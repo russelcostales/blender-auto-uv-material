@@ -1,7 +1,7 @@
 bl_info = {
     'name': 'Auto UV Material',
     'author': 'Auto UV Material',
-    'version': (1, 0, 0),
+    'version': (1, 0, 1),
     'blender': (4, 2, 0),
     'location': 'View3D > Sidebar > Auto UV Material',
     'category': 'Material',
@@ -67,17 +67,26 @@ def configure(mat, grid):
     mat.node_tree.links.new(shader.outputs['BSDF'], out.inputs['Surface'])
 
 
-def unique_material_name(obj):
-    # If an unrelated material owns the exact name, rename only the selected
-    # object, not the unrelated material or any unselected object.
-    base = obj.name
-    i = 1
-    while bpy.data.materials.get(obj.name) is not None:
-        candidate = f'{base[:48]}_{i:03d}'
-        if bpy.data.objects.get(candidate) is None and bpy.data.materials.get(candidate) is None:
-            obj.name = candidate
-            break
-        i += 1
+def reusable_material(mat, obj):
+    if not mat or mat.library or mat.override_library:
+        return False
+    local_refs = sum(1 for m in obj.data.materials if m == mat)
+    local_refs += sum(1 for slot in obj.material_slots
+                      if slot.link == 'OBJECT' and slot.material == mat)
+    return mat.users - int(mat.use_fake_user) <= local_refs
+
+
+def find_material(obj):
+    # Prefer the exact name, including unused and fake-user-only materials.
+    mat = bpy.data.materials.get(obj.name)
+    if reusable_material(mat, obj):
+        return mat
+    # Reuse our previously assigned fallback if the exact name is occupied.
+    for slot in obj.material_slots:
+        mat = slot.material
+        if reusable_material(mat, obj) and mat.get('auto_uv_owner') == obj.name:
+            return mat
+    return None
 
 
 class AUTO_UV_MATERIAL_OT_assign(bpy.types.Operator):
@@ -92,7 +101,7 @@ class AUTO_UV_MATERIAL_OT_assign(bpy.types.Operator):
 
     def execute(self, context):
         grid = get_grid()
-        created = fixed = renamed = cleared = unchanged = skipped = deleted = 0
+        created = fixed = cleared = unchanged = skipped = deleted = 0
         old_materials = set()
         for obj in sorted(context.selected_objects, key=lambda o: o.name):
             if obj.type != 'MESH':
@@ -100,21 +109,16 @@ class AUTO_UV_MATERIAL_OT_assign(bpy.types.Operator):
             if obj.library or obj.override_library:
                 skipped += 1
                 continue
-            original = obj.name
             slots = [s.material for s in obj.material_slots]
             old_materials.update(m for m in slots if m)
             # Isolate shared mesh data so unselected objects remain untouched.
             if obj.data.users > 1 or obj.data.library:
                 obj.data = obj.data.copy()
-            # Reuse only a matching material that is exclusively used here.
-            mat = bpy.data.materials.get(obj.name)
-            local_refs = sum(1 for m in obj.data.materials if m == mat) if mat else 0
-            if mat:
-                local_refs += sum(1 for s in obj.material_slots if s.link == 'OBJECT' and s.material == mat)
-            if not mat or mat.library or mat.override_library or mat.users > local_refs or mat.use_fake_user:
-                if mat:
-                    unique_material_name(obj)
+            mat = find_material(obj)
+            if mat is None:
+                # Blender may suffix the material name, never the object name.
                 mat = bpy.data.materials.new(obj.name)
+                mat['auto_uv_owner'] = obj.name
                 configure(mat, grid)
                 created += 1
                 changed = True
@@ -124,8 +128,6 @@ class AUTO_UV_MATERIAL_OT_assign(bpy.types.Operator):
                 changed = True
             else:
                 changed = False
-            if obj.name != original:
-                renamed += 1
             if len(slots) != 1 or slots[0] != mat or obj.material_slots[0].link != 'DATA':
                 cleared += sum(1 for m in slots if m != mat) + max(0, slots.count(mat) - 1)
                 obj.data.materials.clear()
@@ -145,7 +147,7 @@ class AUTO_UV_MATERIAL_OT_assign(bpy.types.Operator):
             if mat.users == 0 and not mat.use_fake_user and not mat.library:
                 bpy.data.materials.remove(mat)
                 deleted += 1
-        self.report({'INFO'}, f'Auto UV Material: {created} created, {fixed} repaired, {renamed} renamed, '
+        self.report({'INFO'}, f'Auto UV Material: {created} created, {fixed} repaired, '
                              f'{cleared} slots removed, {deleted} orphan materials deleted, '
                              f'{unchanged} unchanged, {skipped} skipped')
         return {'FINISHED'}
